@@ -1,0 +1,72 @@
+<ivy-module version="2.0">
+    <!--
+      Avoid an organisation/module that matches a real Maven coordinate (e.g. com.jfrog#hello-ivy),
+      otherwise Ivy may merge published metadata from Maven Central/Artifactory.
+    -->
+    <info organisation="com.example" module="hello-ivy" revision="1.0.0" status="integration"/>
+
+    <configurations>
+        <conf name="default" description="Runtime dependencies"/>
+        <conf name="test"    description="Test-only dependencies" extends="default"/>
+    </configurations>
+
+    <dependencies defaultconf="default->default">
+
+        <!-- ============================================================= -->
+        <!-- Baseline (kept from the original demo)                        -->
+        <!-- ============================================================= -->
+        <dependency org="org.apache.commons" name="commons-lang3" rev="3.12.0"/>
+
+        <!-- ============================================================= -->
+        <!-- KNOWN-VULNERABLE dependencies (on purpose, for Xray/JAS demos)-->
+        <!-- These will surface CVEs in `jf audit` / `jf scan` / `jf bs`.  -->
+        <!-- ============================================================= -->
+
+        <!-- Log4Shell: CVE-2021-44228, CVE-2021-45046, CVE-2021-45105 -->
+        <dependency org="org.apache.logging.log4j" name="log4j-core" rev="2.14.1"/>
+        <dependency org="org.apache.logging.log4j" name="log4j-api"  rev="2.14.1"/>
+
+        <!-- Jackson-databind: many deserialization gadget CVEs -->
+        <dependency org="com.fasterxml.jackson.core" name="jackson-databind" rev="2.9.10.1"/>
+
+        <!-- Commons-Collections: CVE-2015-6420 / InvokerTransformer deserialization -->
+        <dependency org="commons-collections" name="commons-collections" rev="3.2.1"/>
+
+        <!-- Spring4Shell: CVE-2022-22965 -->
+        <dependency org="org.springframework" name="spring-core"    rev="5.2.0.RELEASE"/>
+        <dependency org="org.springframework" name="spring-beans"   rev="5.2.0.RELEASE"/>
+        <dependency org="org.springframework" name="spring-web"     rev="5.2.0.RELEASE"/>
+
+        <!-- Struts 2: CVE-2018-11776 / CVE-2017-5638 family -->
+        <dependency org="org.apache.struts" name="struts2-core" rev="2.5.16"/>
+
+        <!-- Netty: several CVEs in this line (e.g. CVE-2021-21290/21295/37136/37137) -->
+        <dependency org="io.netty" name="netty-all" rev="4.1.42.Final"/>
+
+        <!-- ============================================================= -->
+        <!-- MULTI-LICENSE dependencies (for license policy demos)          -->
+        <!-- These typically resolve to 2+ declared licenses (dual or OR)  -->
+        <!-- ============================================================= -->
+
+        <!-- H2 database: dual MPL 2.0 OR EPL 1.0 -->
+        <dependency org="com.h2database" name="h2" rev="1.4.200"/>
+
+        <!-- javax.mail: CDDL 1.0 + GPL-2.0-with-classpath-exception -->
+        <dependency org="javax.mail" name="mail" rev="1.4.7"/>
+
+        <!-- MySQL Connector/J: GPL-2.0 with FOSS exception -->
+        <dependency org="mysql" name="mysql-connector-java" rev="8.0.23"/>
+
+        <!-- Glassfish javax.json: CDDL 1.1 + GPL-2.0-with-classpath-exception -->
+        <dependency org="org.glassfish" name="javax.json" rev="1.1.4"/>
+
+        <!-- Jersey bundle: dual CDDL + GPL -->
+        <dependency org="com.sun.jersey" name="jersey-core" rev="1.19.4"/>
+
+        <!-- ============================================================= -->
+        <!-- Test-only                                                      -->
+        <!-- ============================================================= -->
+        <dependency org="junit" name="junit" rev="4.13.2" conf="test->default"/>
+
+    </dependencies>
+</ivy-module>

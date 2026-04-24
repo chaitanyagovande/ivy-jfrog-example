@@ -1,0 +1,442 @@
+name: "JFCLI: IVY"
+on:
+  workflow_dispatch:
+    inputs:
+      xrayWatches:
+        description: 'Xray Watches (comma-separated, optional)'
+        required: false
+        default: ''
+        type: string
+  push:
+    branches: ["main"]
+
+permissions:
+  actions: read
+  id-token: write
+  packages: write
+  contents: read
+  security-events: write
+  attestations: write
+
+env:
+  JF_RT_URL:           "https://${{ vars.JF_NAME }}.jfrog.io"
+  BUILD_NAME:          "cg-ivy-example"
+  JFROG_XRAY_WATCHES:  ${{ github.event.inputs.xrayWatches }}
+  JOB_SUMMARY:         false
+  JFROG_CLI_LOG_LEVEL: DEBUG
+  JAVA_DISTRIBUTION:   'temurin'
+  JAVA_VERSION:        '11'
+  ANT_VERSION:         '1.10.14'
+  IVY_VERSION:         '2.5.2'
+  DEFAULT_WORKSPACE:   "${{ github.workspace }}"
+
+jobs:
+  ivyPackage:
+    name: "Ivy Package"
+    env:
+      BUILD_ID:             "cg-ivy-example-${{ github.run_number }}"
+      # Virtual repo used for BOTH resolve and publish. Artifactory routes
+      # uploads to the virtual's configured default deployment local.
+      RT_REPO_IVY_VIRTUAL:  "cg-lab-mvn-by-virtual"
+      RT_PROJECT_KEY:       ${{ vars.JF_PROJECT_KEY }}
+      # Published coordinates
+      PUBLISH_ORG:          "com.example"
+      PUBLISH_MODULE:       "hello-ivy"
+      PUBLISH_REVISION:     "1.0.${{ github.run_number }}"
+      PUBLISH_STATUS:       "integration"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: "${{ env.DEFAULT_WORKSPACE }}"
+    steps:
+      # ── Prerequisites ─────────────────────────────────────────
+      - name: "Install prereqs tools"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq tree
+          sudo wget -q https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -O /usr/local/bin/yq
+          sudo chmod +x /usr/local/bin/yq
+          yq --version
+          jq --version
+
+      # ── JFrog CLI (OIDC) ──────────────────────────────────────
+      - name: "Setup JFrog CLI"
+        uses: jfrog/setup-jfrog-cli@v4
+        id: setup-cli
+        env:
+          JF_URL:              ${{ env.JF_RT_URL }}
+          JFROG_CLI_LOG_LEVEL: ${{ env.JFROG_CLI_LOG_LEVEL }}
+          JF_GIT_TOKEN:        ${{ secrets.GITHUB_TOKEN }}
+        with:
+          version:                   latest
+          oidc-provider-name:        ${{ vars.JF_OIDC_PROVIDER_NAME }}
+          disable-job-summary:       ${{ env.JOB_SUMMARY }}
+          disable-auto-build-publish: true
+
+      # ── Clone ──────────────────────────────────────────────────
+      - name: "Clone VCS"
+        uses: actions/checkout@v4
+
+      # ── JDK ────────────────────────────────────────────────────
+      - name: "Setup JDK ${{ env.JAVA_DISTRIBUTION }} ${{ env.JAVA_VERSION }}"
+        uses: actions/setup-java@v4
+        with:
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # ── Ant + Ivy ──────────────────────────────────────────────
+      - name: "Install Apache Ant ${{ env.ANT_VERSION }} + Ivy ${{ env.IVY_VERSION }}"
+        run: |
+          set -e
+          mkdir -p "$HOME/tools"
+          curl -sSLO "https://archive.apache.org/dist/ant/binaries/apache-ant-${{ env.ANT_VERSION }}-bin.tar.gz"
+          tar -xzf "apache-ant-${{ env.ANT_VERSION }}-bin.tar.gz" -C "$HOME/tools"
+          ANT_HOME="$HOME/tools/apache-ant-${{ env.ANT_VERSION }}"
+          # Ivy must live on Ant's classpath (Ant auto-loads everything in lib/).
+          curl -sSL \
+            "https://repo1.maven.org/maven2/org/apache/ivy/ivy/${{ env.IVY_VERSION }}/ivy-${{ env.IVY_VERSION }}.jar" \
+            -o "$ANT_HOME/lib/ivy-${{ env.IVY_VERSION }}.jar"
+          echo "ANT_HOME=$ANT_HOME"  >> "$GITHUB_ENV"
+          echo "$ANT_HOME/bin"       >> "$GITHUB_PATH"
+
+      # ── Software versions ──────────────────────────────────────
+      - name: "Software versions"
+        run: |
+          jf --version
+          jf rt ping
+          java -version
+          ant -version
+          jf config show
+
+      # ── Configure Ivy to resolve from Artifactory ──────────────
+      - name: "Config Ivy credentials (Artifactory)"
+        env:
+          JF_ACCESS_TOKEN: ${{ steps.setup-cli.outputs.oidc-token }}
+          JF_OIDC_USER:    ${{ steps.setup-cli.outputs.oidc-user }}
+        run: |
+          JF_HOST="$(echo '${{ env.JF_RT_URL }}' | sed -E 's|^https?://||')"
+          # The checked-in ivysettings.xml already supports an optional
+          # ivysettings.local.xml for creds; we just generate that here
+          # with the short-lived OIDC token.
+          cat > ivysettings.local.xml <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <ivysettings>
+            <credentials host="${JF_HOST}"
+                         realm="Artifactory Realm"
+                         username="${JF_OIDC_USER:-oidc}"
+                         passwd="${JF_ACCESS_TOKEN}"/>
+          </ivysettings>
+          EOF
+          chmod 600 ivysettings.local.xml
+          echo "--- ivysettings.xml (unchanged) ---"
+          cat ivysettings.xml
+
+      # Export the Ivy resolver URL + publish props once so every `ant` step picks them up.
+      - name: "Export ANT_OPTS (resolver URL + publish props)"
+        run: |
+          {
+            echo "ANT_OPTS=-Dartifactory.url=${{ env.JF_RT_URL }}/artifactory/${{ env.RT_REPO_IVY_VIRTUAL }} \
+-Dpublish.revision=${{ env.PUBLISH_REVISION }} \
+-Dpublish.status=${{ env.PUBLISH_STATUS }}"
+          } >> "$GITHUB_ENV"
+
+      # ── List workspace ─────────────────────────────────────────
+      - name: "List workspace"
+        run: |
+          pwd
+          tree -L 2 .
+
+      # ── Step Summary header ────────────────────────────────────
+      - name: "Ivy: Summary"
+        run: |
+          {
+            echo "# :frog: Ivy: Summary :pushpin:"
+            echo
+            echo " - Installed JFrog CLI [$(jf --version)](https://jfrog.com/getcli/) and Java ${{ env.JAVA_VERSION }} (${{ env.JAVA_DISTRIBUTION }})"
+            echo "    - $(jf --version)"
+            echo "    - $(ant -version)"
+            echo " - Configured JFrog CLI with SaaS Artifactory OIDC integration"
+            echo
+            echo " - Variables info"
+            echo "    - ID: ${{ env.BUILD_ID }}"
+            echo "    - Build Name: ${{ env.BUILD_NAME }}"
+            if [ -n "${{ env.RT_PROJECT_KEY }}" ]; then
+              echo "    - Project Key: ${{ env.RT_PROJECT_KEY }}"
+            fi
+            echo "    - Virtual Repo (resolve + publish): ${{ env.RT_REPO_IVY_VIRTUAL }}"
+            echo "    - Publish coordinates: ${{ env.PUBLISH_ORG }}#${{ env.PUBLISH_MODULE }};${{ env.PUBLISH_REVISION }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Resolve + Report (Ivy) ─────────────────────────────────
+      - name: "Ivy: resolve + XML report"
+        run: |
+          ant resolve
+          ant report
+          echo "--- lib/ ---"
+          ls -lah lib/
+          echo "--- build/ivy-report/ ---"
+          ls -lah build/ivy-report/ || true
+
+      # ── Curation audit ─────────────────────────────────────────
+      # `jf ca` is evaluated against the Artifactory instance's curation
+      # policies — it does not accept --project, so we deliberately do NOT
+      # pass PROJECT_FLAG here (some CLI versions reject it with "unknown flag").
+      - name: "Curation: audit"
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          jf ca --format=table --threads=100 || true
+
+      # ── JAS Audit (SCA disabled: Ivy is unsupported by `jf audit`) ─────
+      #
+      # `jf audit` does NOT support Apache Ivy for SCA. It auto-detects a
+      # supported build tool (Maven, Gradle, npm, yarn, pnpm, pip, pipenv,
+      # poetry, Go, NuGet, Cocoapods, Swift, conan) by walking the project
+      # tree; an `ivy.xml` descriptor is unrecognized, so SCA silently
+      # reports "no build tool or package manager configured".
+      #
+      # SCA coverage for this Ivy project is provided by:
+      #   - `jf scan <jar>`        – Xray binary scan of the produced JAR
+      #   - `jf rt bad --from-rt`  – attach Ivy-resolved deps to build-info
+      #   - `jf bs`                – build scan of the published build-info
+      #
+      # We still run `jf audit` for JAS (secrets + SAST) because those are
+      # source-tree scans and independent of the build tool.
+      - name: "JAS: Audit (secrets + SAST)"
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          PROJECT_FLAG=""
+          if [ -n "${{ env.RT_PROJECT_KEY }}" ]; then
+            PROJECT_FLAG="--project=${{ env.RT_PROJECT_KEY }}"
+          fi
+
+          if [ -z "${{ env.JFROG_XRAY_WATCHES }}" ]; then
+            jf audit \
+              --sca=false --secrets=true --sast=true \
+              --licenses=true --validate-secrets=true --vuln=true \
+              --format=table --extended-table=true \
+              --threads=100 \
+              --exclusions="build;.git;bin;dist;lib" \
+              --fail=false \
+              ${PROJECT_FLAG}
+          else
+            jf audit \
+              --sca=false --secrets=true --sast=true \
+              --licenses=true --validate-secrets=true --vuln=true \
+              --format=table --extended-table=true \
+              --threads=100 \
+              --exclusions="build;.git;bin;dist;lib" \
+              --fail=false \
+              --watches "${{ env.JFROG_XRAY_WATCHES }}" \
+              ${PROJECT_FLAG}
+          fi
+
+      # ── Build JAR + Ivy descriptor ─────────────────────────────
+      - name: "Package: ant deliver (jar + resolved ivy.xml)"
+        id: ant-deliver
+        run: |
+          ant deliver
+          JAR_PATH="dist/${{ env.PUBLISH_MODULE }}-${{ env.PUBLISH_REVISION }}.jar"
+          IVY_PATH="dist/ivy-${{ env.PUBLISH_REVISION }}.xml"
+          test -f "${JAR_PATH}"
+          test -f "${IVY_PATH}"
+          echo "jar_path=${JAR_PATH}" >> "$GITHUB_OUTPUT"
+          echo "ivy_path=${IVY_PATH}" >> "$GITHUB_OUTPUT"
+          echo "Built JAR: ${JAR_PATH}"
+          echo "Built Ivy: ${IVY_PATH}"
+          ls -la dist/
+
+      # ── Xray: Artifact scan ────────────────────────────────────
+      # Scan only the produced JAR, not the whole dist/ directory (which
+      # also contains the Ivy descriptor XML and — locally — stale JARs
+      # from previous runs).
+      - name: "Package: Xray - Artifact scan"
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          PROJECT_FLAG=""
+          if [ -n "${{ env.RT_PROJECT_KEY }}" ]; then
+            PROJECT_FLAG="--project=${{ env.RT_PROJECT_KEY }}"
+          fi
+          jf scan "${{ steps.ant-deliver.outputs.jar_path }}" \
+            --licenses=true --vuln=true \
+            --format=table --extended-table=true \
+            --threads=100 \
+            --fail=false \
+            ${PROJECT_FLAG}
+
+      # ── Upload JAR + Ivy descriptor (Ivy layout) ───────────────
+      #
+      # We upload through the VIRTUAL repo. Artifactory routes the write to
+      # the virtual's configured default deployment local.
+      #
+      # Default Artifactory Ivy layout:
+      #   [org]/[module]/[revision]/jars/[module]-[revision].jar
+      #   [org]/[module]/[revision]/ivys/ivy-[revision].xml
+      - name: "Upload: JAR + Ivy descriptor to Artifactory"
+        run: |
+          PROJECT_FLAG=""
+          if [ -n "${{ env.RT_PROJECT_KEY }}" ]; then
+            PROJECT_FLAG="--project=${{ env.RT_PROJECT_KEY }}"
+          fi
+
+          ORG="${{ env.PUBLISH_ORG }}"
+          MOD="${{ env.PUBLISH_MODULE }}"
+          REV="${{ env.PUBLISH_REVISION }}"
+          REPO="${{ env.RT_REPO_IVY_VIRTUAL }}"
+
+          jf rt upload \
+            "${{ steps.ant-deliver.outputs.jar_path }}" \
+            "${REPO}/${ORG}/${MOD}/${REV}/jars/${MOD}-${REV}.jar" \
+            --build-name="${{ env.BUILD_NAME }}" \
+            --build-number="${{ env.BUILD_ID }}" \
+            --module="${{ env.BUILD_NAME }}" \
+            --flat=true \
+            --detailed-summary=true \
+            ${PROJECT_FLAG}
+
+          jf rt upload \
+            "${{ steps.ant-deliver.outputs.ivy_path }}" \
+            "${REPO}/${ORG}/${MOD}/${REV}/ivys/ivy-${REV}.xml" \
+            --build-name="${{ env.BUILD_NAME }}" \
+            --build-number="${{ env.BUILD_ID }}" \
+            --module="${{ env.BUILD_NAME }}" \
+            --flat=true \
+            --detailed-summary=true \
+            ${PROJECT_FLAG}
+
+      # ── Build Info: env ────────────────────────────────────────
+      - name: "BuildInfo: Collect env"
+        run: |
+          PROJECT_FLAG=""
+          if [ -n "${{ env.RT_PROJECT_KEY }}" ]; then
+            PROJECT_FLAG="--project=${{ env.RT_PROJECT_KEY }}"
+          fi
+          jf rt bce ${{ env.BUILD_NAME }} ${{ env.BUILD_ID }} ${PROJECT_FLAG}
+
+      # ── Build Info: VCS ────────────────────────────────────────
+      - name: "BuildInfo: Add VCS info"
+        run: |
+          PROJECT_FLAG=""
+          if [ -n "${{ env.RT_PROJECT_KEY }}" ]; then
+            PROJECT_FLAG="--project=${{ env.RT_PROJECT_KEY }}"
+          fi
+          jf rt bag ${{ env.BUILD_NAME }} ${{ env.BUILD_ID }} ${PROJECT_FLAG}
+
+      # ── Build Info: Dependencies (jf rt bad) ───────────────────
+      #
+      # jf CLI has no native Ivy extractor, so we do this manually.
+      # The Ivy XML report gives us every org/module/version (including
+      # transitives). We turn that into a JFrog file-spec that points at
+      # the exact Maven-layout paths inside the virtual repo, then feed
+      # it to `jf rt bad --from-rt --spec=...`.
+      - name: "BuildInfo: Add Ivy dependencies"
+        run: |
+          PROJECT_FLAG=""
+          if [ -n "${{ env.RT_PROJECT_KEY }}" ]; then
+            PROJECT_FLAG="--project=${{ env.RT_PROJECT_KEY }}"
+          fi
+
+          IVY_REPORT=$(ls build/ivy-report/*-default.xml | head -1)
+          DEPS_SPEC="$(mktemp)"
+
+          IVY_REPORT_PATH="${IVY_REPORT}" IVY_REPO="${{ env.RT_REPO_IVY_VIRTUAL }}" \
+          python3 - "$DEPS_SPEC" <<'PY'
+          import json, os, sys, xml.etree.ElementTree as ET
+
+          report_path = os.environ["IVY_REPORT_PATH"]
+          repo        = os.environ["IVY_REPO"]
+          out_path    = sys.argv[1]
+
+          root = ET.parse(report_path).getroot()
+          files, seen = [], set()
+          for module in root.findall("./dependencies/module"):
+              org  = module.get("organisation") or ""
+              name = module.get("name") or ""
+              if not org or not name:
+                  continue
+              org_path = org.replace(".", "/")
+              for rev in module.findall("./revision"):
+                  version = rev.get("name") or ""
+                  if not version or rev.get("evicted"):
+                      continue
+                  for art in rev.findall("./artifacts/artifact"):
+                      art_name   = art.get("name") or name
+                      ext        = art.get("ext") or "jar"
+                      classifier = art.get("extra-classifier") or art.get("classifier") or ""
+                      suffix     = f"-{classifier}" if classifier else ""
+                      path = f"{repo}/{org_path}/{name}/{version}/{art_name}-{version}{suffix}.{ext}"
+                      if path in seen:
+                          continue
+                      seen.add(path)
+                      files.append({"pattern": path})
+
+          with open(out_path, "w") as f:
+              json.dump({"files": files}, f, indent=2)
+          print(f"Wrote {len(files)} dependency patterns -> {out_path}", file=sys.stderr)
+          PY
+
+          DEP_COUNT=$(python3 -c "import json; print(len(json.load(open('${DEPS_SPEC}'))['files']))")
+          echo "Adding ${DEP_COUNT} dependencies from Artifactory to build-info"
+          cat "${DEPS_SPEC}"
+
+          jf rt bad ${{ env.BUILD_NAME }} ${{ env.BUILD_ID }} \
+            --from-rt \
+            --module="${{ env.BUILD_NAME }}" \
+            ${PROJECT_FLAG} \
+            --spec="${DEPS_SPEC}" \
+            || echo "WARN: failed to add some dependencies from RT (continuing)"
+
+          # Safety net: also attach the local JARs in case a transitive was
+          # served from a remote fallback and isn't cached in the virtual.
+          jf rt bad ${{ env.BUILD_NAME }} ${{ env.BUILD_ID }} \
+            --from-rt=false \
+            --module="${{ env.BUILD_NAME }}" \
+            ${PROJECT_FLAG} \
+            "./lib/*.jar" || true
+
+          rm -f "${DEPS_SPEC}"
+
+      # ── Build Info: Publish ────────────────────────────────────
+      - name: "BuildInfo: Build Publish"
+        run: |
+          PROJECT_FLAG=""
+          if [ -n "${{ env.RT_PROJECT_KEY }}" ]; then
+            PROJECT_FLAG="--project=${{ env.RT_PROJECT_KEY }}"
+          fi
+          jf rt bp ${{ env.BUILD_NAME }} ${{ env.BUILD_ID }} \
+            --detailed-summary=true \
+            ${PROJECT_FLAG}
+
+      # ── Xray: Build scan ───────────────────────────────────────
+      - name: "BuildInfo: Xray - Build scan"
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          PROJECT_FLAG=""
+          if [ -n "${{ env.RT_PROJECT_KEY }}" ]; then
+            PROJECT_FLAG="--project=${{ env.RT_PROJECT_KEY }}"
+          fi
+          jf bs ${{ env.BUILD_NAME }} ${{ env.BUILD_ID }} \
+            --fail=false --format=table --extended-table=true --vuln=true \
+            ${PROJECT_FLAG}
+
+      # ── Optional: Add Builds to Indexing Configuration ─────────
+      # - name: "Optional: Add Builds to Indexing Configuration"
+      #   run: |
+      #     jf xr curl "/api/v1/binMgr/builds" -H 'Content-Type: application/json' \
+      #       -d '{"names": ["${{ env.BUILD_NAME }}"] }'
+
+      # ── Optional: Release Bundle v2 ───────────────────────────
+      # - name: "RLM: RBv2 Create NEW"
+      #   env:
+      #     RBv2_SPEC_JSON: "rbv2-spec-info.json"
+      #   run: |
+      #     echo "{ \"files\": [ {\"build\": \"${{ env.BUILD_NAME }}/${{ env.BUILD_ID }}\", \"includeDeps\":\"false\"} ] }" > ${{ env.RBv2_SPEC_JSON }}
+      #     jf rbc ${{ env.BUILD_NAME }} ${{ env.BUILD_ID }} \
+      #       --sync=true \
+      #       --signing-key=${{ secrets.RBV2_SIGNING_KEY }} \
+      #       --spec=${{ env.RBv2_SPEC_JSON }} \
+      #       --project=${{ env.RT_PROJECT_KEY }}

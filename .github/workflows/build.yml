@@ -1,0 +1,64 @@
+name: "Main / Pull requests build"
+on:
+  pull_request:
+    paths-ignore:
+      - '*.txt'
+      - 'LICENSE'
+      - 'docs/**'
+    branches: [main]
+  push:
+    branches:
+      - main
+
+env:
+  JAVA_DISTRIBUTION: 'temurin'
+  JAVA_VERSION:      '11'
+  ANT_VERSION:       '1.10.14'
+  IVY_VERSION:       '2.5.2'
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, macos-13]
+      max-parallel: 1
+    steps:
+      - name: "Clone VCS"
+        uses: actions/checkout@v4
+
+      - name: "Setup JDK ${{ env.JAVA_VERSION }}"
+        uses: actions/setup-java@v4
+        with:
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: "Install Apache Ant + Ivy"
+        run: |
+          set -e
+          mkdir -p "$HOME/tools"
+          curl -sSLO "https://archive.apache.org/dist/ant/binaries/apache-ant-${{ env.ANT_VERSION }}-bin.tar.gz"
+          tar -xzf "apache-ant-${{ env.ANT_VERSION }}-bin.tar.gz" -C "$HOME/tools"
+          ANT_HOME="$HOME/tools/apache-ant-${{ env.ANT_VERSION }}"
+          curl -sSL \
+            "https://repo1.maven.org/maven2/org/apache/ivy/ivy/${{ env.IVY_VERSION }}/ivy-${{ env.IVY_VERSION }}.jar" \
+            -o "$ANT_HOME/lib/ivy-${{ env.IVY_VERSION }}.jar"
+          echo "ANT_HOME=$ANT_HOME" >> "$GITHUB_ENV"
+          echo "$ANT_HOME/bin"      >> "$GITHUB_PATH"
+          ant -version
+
+      # For PR/plain-build we resolve from Maven Central directly so forks
+      # without access to the Artifactory repo can still validate the build.
+      # The checked-in ivysettings.xml already falls back to Maven Central
+      # when -Dartifactory.url is not provided.
+
+      - name: "Build with Ant + Ivy"
+        run: |
+          ant resolve
+          ant jar
+          ls -lah dist/
+
+      - name: "Smoke test: run produced JAR"
+        run: |
+          ant run

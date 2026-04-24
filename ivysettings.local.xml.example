@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ivysettings>
+  <credentials host="psazuse.jfrog.io" realm="Artifactory Realm"
+      username="YOUR_USER" passwd="YOUR_PASSWORD_OR_IDENTITY_TOKEN"/>
+</ivysettings>

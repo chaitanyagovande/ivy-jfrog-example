@@ -1,0 +1,78 @@
+<project name="hello-ivy" default="jar" xmlns:ivy="antlib:org.apache.ivy.ant">
+    <!--
+      Ivy must be on Ant's classpath. Either:
+        - place ivy-<version>.jar in $ANT_HOME/lib  (Ant auto-loads lib/*.jar)
+        - or invoke:  ant -lib /path/to/ivy-<version>.jar <target>
+    -->
+
+    <property name="src.dir"   value="src"/>
+    <property name="build.dir" value="bin"/>
+    <property name="dist.dir"  value="dist"/>
+    <property name="lib.dir"   value="lib"/>
+    <!-- These are overridden by -Dpublish.revision=… in CI/local scripts; defaults make `ant jar` work standalone. -->
+    <property name="publish.revision" value="1.0.0"/>
+    <property name="publish.status"   value="integration"/>
+
+    <path id="lib.path">
+        <fileset dir="${lib.dir}" includes="*.jar"/>
+    </path>
+
+    <target name="clean" description="Remove build outputs">
+        <delete dir="${build.dir}"/>
+        <delete dir="${dist.dir}"/>
+    </target>
+
+    <target name="clean-all" depends="clean" description="Remove build outputs and resolved libs">
+        <delete dir="${lib.dir}"/>
+    </target>
+
+    <target name="resolve" description="Resolve dependencies with Ivy">
+        <ivy:resolve/>
+        <ivy:retrieve pattern="${lib.dir}/[artifact]-[revision](-[classifier]).[ext]"/>
+        <!-- Keep only runtime jars on the compile/class path -->
+        <delete quiet="true">
+            <fileset dir="${lib.dir}" includes="*-sources.jar,*-javadoc.jar"/>
+        </delete>
+    </target>
+
+    <target name="report" depends="resolve"
+            description="Emit an Ivy XML resolution report (used to build a JFrog file-spec)">
+        <mkdir dir="build/ivy-report"/>
+        <ivy:report todir="build/ivy-report" graph="false" xml="true"/>
+    </target>
+
+    <target name="compile" depends="resolve" description="Compile sources">
+        <mkdir dir="${build.dir}"/>
+        <javac srcdir="${src.dir}" destdir="${build.dir}"
+               classpathref="lib.path"
+               includeantruntime="false" release="11"/>
+    </target>
+
+    <target name="jar" depends="compile" description="Package a runnable JAR (named [module]-[revision].jar for Ivy-layout publish)">
+        <mkdir dir="${dist.dir}"/>
+        <jar destfile="${dist.dir}/hello-ivy-${publish.revision}.jar" basedir="${build.dir}">
+            <manifest>
+                <attribute name="Main-Class"        value="test.HelloWorld"/>
+                <attribute name="Implementation-Version" value="${publish.revision}"/>
+            </manifest>
+        </jar>
+    </target>
+
+    <target name="deliver" depends="resolve,jar"
+            description="Emit a 'resolved' ivy.xml into dist/ ready to publish alongside the JAR">
+        <mkdir dir="${dist.dir}"/>
+        <ivy:deliver
+            deliverpattern="${dist.dir}/ivy-[revision].xml"
+            pubrevision="${publish.revision}"
+            status="${publish.status}"/>
+    </target>
+
+    <target name="run" depends="jar" description="Run the produced JAR">
+        <java fork="true" classname="test.HelloWorld">
+            <classpath>
+                <pathelement location="${dist.dir}/hello-ivy-${publish.revision}.jar"/>
+                <path refid="lib.path"/>
+            </classpath>
+        </java>
+    </target>
+</project>

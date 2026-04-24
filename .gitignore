@@ -1,0 +1,20 @@
+bin/
+dist/
+lib/
+build/
+ivysettings.local.xml
+local.properties
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# direnv local overrides (e.g. .envrc.local for per-dev tweaks)
+.envrc.local
+.direnv/
+
+# Tools bootstrapped into this repo by scripts/bootstrap.sh.
+# We keep ./tools/ committed (it has the bundled ivy.jar fallback) but
+# exclude anything that bootstrap.sh downloads.
+tools/apache-ant-*/
+tools/cache/

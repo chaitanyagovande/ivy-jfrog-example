@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ivysettings>
+  <properties environment="env"/>
+
+  <!--
+    Single Artifactory virtual repo used for BOTH resolve and publish.
+    Artifactory routes uploads to its configured default deployment local.
+
+    artifactory.url is provided via -Dartifactory.url=… from scripts/build.sh and
+    the jf-cli.yml workflow. If unset, we fall back to public Maven Central so a
+    bare `ant jar` still works on a fresh clone without Artifactory.
+  -->
+  <property name="artifactory.url" value="https://repo1.maven.org/maven2" override="false"/>
+
+  <settings defaultResolver="main"/>
+
+  <!-- Optional credentials for the virtual URL; see ivysettings.local.xml.example. -->
+  <include file="ivysettings.local.xml" optional="true"/>
+
+  <resolvers>
+    <chain name="main" returnFirst="true">
+      <!-- Try Ivy layout first (finds artifacts published by this repo and any other Ivy module in the virtual). -->
+      <url name="artifactory-ivy" m2compatible="false" checkmodified="true">
+        <ivy     pattern="${artifactory.url}/[organisation]/[module]/[revision]/ivys/ivy-[revision].xml"/>
+        <artifact pattern="${artifactory.url}/[organisation]/[module]/[revision]/[type]s/[module]-[revision](-[classifier]).[ext]"/>
+      </url>
+
+      <!-- Then Maven layout (third-party deps that live as Maven GAVs). -->
+      <ibiblio name="artifactory-mvn" m2compatible="true" root="${artifactory.url}"/>
+
+      <!-- Public Maven Central fallback so `ant jar` works without Artifactory. -->
+      <ibiblio name="central" m2compatible="true" root="https://repo1.maven.org/maven2/"/>
+    </chain>
+  </resolvers>
+</ivysettings>
